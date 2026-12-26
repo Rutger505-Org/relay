@@ -1,6 +1,8 @@
 import { headers } from "next/headers";
+import SuperJSON from "superjson";
 
 import { auth } from "@/server/auth";
+import { endCallIfStillOffline } from "@/server/calls";
 import { db } from "@/server/db";
 import { getAcceptedFriendIds } from "@/server/friends";
 import {
@@ -47,7 +49,7 @@ export async function GET(request: Request): Promise<Response> {
     start(controller) {
       const send = (event: RealtimeEvent) => {
         controller.enqueue(
-          encoder.encode(`data: ${JSON.stringify(event)}\n\n`),
+          encoder.encode(`data: ${SuperJSON.stringify(event)}\n\n`),
         );
       };
 
@@ -66,6 +68,7 @@ export async function GET(request: Request): Promise<Response> {
         unsubscribe();
         // Broadcast offline when this was the user's last open connection.
         if (removeConnection(userId)) {
+          endCallIfStillOffline(userId);
           void getAcceptedFriendIds(db, userId).then((friendIds) => {
             for (const friendId of friendIds) {
               publishToUser(friendId, {

@@ -1,5 +1,6 @@
 import { EventEmitter } from "node:events";
 
+import type { CallView } from "@/server/call-registry";
 import type { dmMessage } from "@/server/db/schema";
 
 /**
@@ -19,33 +20,15 @@ export type RealtimeEvent =
   // A friendship changed (request received/accepted/declined/removed). The
   // client just refetches its friend queries when it sees this.
   | { type: "friends" }
-  // 1:1 voice call signaling. All media flows through the LiveKit SFU, so it
-  // is always server-relayed (never peer-to-peer).
-  | {
-      type: "call";
-      kind: "ring" | "accept" | "decline" | "cancel" | "hangup";
-      fromUserId: string;
-      roomName: string;
-    };
+  // The user's call started ringing or was answered / is over.
+  | { type: "call"; call: CallView }
+  | { type: "call-ended"; callId: string };
 
-/**
- * Live state of an in-flight call, keyed by room name. Used to derive the
- * call-log outcome (missed/declined/completed) and duration when the call ends,
- * since the individual tRPC mutations are otherwise stateless. Single-pod, like
- * presence — moves to shared storage alongside the bus when scaling out.
- */
-export type ActiveCall = {
-  callerId: string;
-  calleeId: string;
-  ringAt: number;
-  connectedAt?: number;
-};
-
-// Survive HMR in dev: reuse a single emitter + presence registry across reloads.
+// One emitter + presence registry per process, whatever bundle or HMR reload
+// loads this module.
 const globalForBus = globalThis as unknown as {
   realtimeBus?: EventEmitter;
   realtimePresence?: Map<string, number>;
-  realtimeCalls?: Map<string, ActiveCall>;
 };
 
 const bus =
@@ -60,36 +43,8 @@ const bus =
 /** userId -> number of open SSE connections (a user may have several tabs). */
 const presence = globalForBus.realtimePresence ?? new Map<string, number>();
 
-/** roomName -> in-flight call state. */
-const calls = globalForBus.realtimeCalls ?? new Map<string, ActiveCall>();
-
-if (process.env.NODE_ENV !== "production") {
-  globalForBus.realtimeBus = bus;
-  globalForBus.realtimePresence = presence;
-  globalForBus.realtimeCalls = calls;
-}
-
-/** Record a newly-ringing call. Overwrites any stale entry for the room. */
-export function beginCall(
-  roomName: string,
-  callerId: string,
-  calleeId: string,
-): void {
-  calls.set(roomName, { callerId, calleeId, ringAt: Date.now() });
-}
-
-/** Mark a ringing call as answered (sets the connect timestamp once). */
-export function markCallConnected(roomName: string): void {
-  const call = calls.get(roomName);
-  if (call && !call.connectedAt) call.connectedAt = Date.now();
-}
-
-/** Remove and return a call's state, so the ender can log it exactly once. */
-export function endCall(roomName: string): ActiveCall | undefined {
-  const call = calls.get(roomName);
-  if (call) calls.delete(roomName);
-  return call;
-}
+globalForBus.realtimeBus = bus;
+globalForBus.realtimePresence = presence;
 
 /**
  * Register an open connection for a user. Returns `true` when this is their

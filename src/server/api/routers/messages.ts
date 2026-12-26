@@ -1,4 +1,3 @@
-import { TRPCError } from "@trpc/server";
 import { and, asc, count, eq, isNull, or } from "drizzle-orm";
 import { z } from "zod";
 
@@ -6,43 +5,9 @@ import {
   createTRPCRouter,
   protectedProcedure,
 } from "@/server/api/trpc";
-import { dmMessage, friendship } from "@/server/db/schema";
-import type { db } from "@/server/db";
+import { dmMessage } from "@/server/db/schema";
+import { assertFriends } from "@/server/friends";
 import { publishToUser } from "@/server/realtime";
-
-/** Throw unless `me` and `other` are accepted friends. */
-async function assertFriends(
-  conn: typeof db,
-  me: string,
-  other: string,
-): Promise<void> {
-  const [row] = await conn
-    .select({ id: friendship.id })
-    .from(friendship)
-    .where(
-      and(
-        eq(friendship.status, "accepted"),
-        or(
-          and(
-            eq(friendship.requesterId, me),
-            eq(friendship.addresseeId, other),
-          ),
-          and(
-            eq(friendship.requesterId, other),
-            eq(friendship.addresseeId, me),
-          ),
-        ),
-      ),
-    )
-    .limit(1);
-
-  if (!row) {
-    throw new TRPCError({
-      code: "FORBIDDEN",
-      message: "You can only message friends.",
-    });
-  }
-}
 
 export const messagesRouter = createTRPCRouter({
   /** Full conversation between me and another user, oldest first. */

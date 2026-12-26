@@ -1,35 +1,32 @@
 "use client";
 
-import { Avatar } from "@/app/_components/avatar";
-import { useRealtimeEvent } from "@/app/_components/realtime";
+import { CallNotice, CallOverlay } from "@/app/_components/call-overlay";
+import { callReducer, idleCall } from "@/app/_components/call-state";
+import {
+  useRealtimeEvent,
+  useRealtimeOpen,
+} from "@/app/_components/realtime";
 import {
   Ringtone,
   ensureNotificationPermission,
   showIncomingCallNotification,
 } from "@/app/_components/ringtone";
-import { Button } from "@/components/ui/button";
-import { api } from "@/trpc/react";
-import { Room, RoomEvent, Track, type RemoteTrack } from "livekit-client";
-import { Mic, MicOff, Phone, PhoneOff } from "lucide-react";
+import { VoiceRoom } from "@/app/_components/voice-room";
+import { api, type RouterOutputs } from "@/trpc/react";
+import { TRPCClientError } from "@trpc/client";
 import {
   createContext,
-  useCallback,
   useContext,
   useEffect,
+  useReducer,
   useRef,
   useState,
   type ReactNode,
 } from "react";
 
-type CallState =
-  | { phase: "idle" }
-  | { phase: "outgoing"; peerId: string }
-  | { phase: "incoming"; peerId: string }
-  | { phase: "connected"; peerId: string };
-
 const CallContext = createContext<{
   startCall: (peerId: string) => void;
-  state: CallState;
+  busy: boolean;
 } | null>(null);
 
 export function useCall() {
@@ -38,141 +35,145 @@ export function useCall() {
   return ctx;
 }
 
+function noticeFor(error: unknown): string {
+  return error instanceof TRPCClientError
+    ? error.message
+    : "Could not connect the audio. Check your microphone and try again.";
+}
+
 /**
- * Manages 1:1 voice calls over the self-hosted LiveKit SFU. All audio flows
- * through the SFU (server-relayed, never peer-to-peer). Renders the incoming /
- * outgoing / in-call overlay.
+ * 1:1 voice calls. The server decides which call the user is in and pushes
+ * that to every tab; the tab that started or accepted it carries the audio.
  */
 export function CallProvider({ children }: { children: ReactNode }) {
-  const [state, setState] = useState<CallState>({ phase: "idle" });
+  const [state, dispatch] = useReducer(callReducer, idleCall);
   const [muted, setMuted] = useState(false);
-  const roomRef = useRef<Room | null>(null);
+  const voiceRef = useRef<VoiceRoom | null>(null);
   const audioContainerRef = useRef<HTMLDivElement>(null);
-  const ringtoneRef = useRef<Ringtone | null>(null);
-  const notificationRef = useRef<Notification | null>(null);
+  /** Identifies the latest start/accept, so a cancelled one can't join. */
+  const attemptRef = useRef<symbol | null>(null);
+  const lastEndedRef = useRef<string | null>(null);
+  const callEventsRef = useRef(0);
 
+  const utils = api.useUtils();
   const friends = api.friends.list.useQuery();
   const handleFor = (id: string) =>
     friends.data?.find((f) => f.id === id)?.username ?? "friend";
 
   const start = api.voice.start.useMutation();
   const accept = api.voice.accept.useMutation();
-  const signal = api.voice.signal.useMutation();
+  const end = api.voice.end.useMutation();
 
-  const teardownRoom = useCallback(() => {
-    void roomRef.current?.disconnect();
-    roomRef.current = null;
+  const leaveVoice = () => {
+    attemptRef.current = null;
+    voiceRef.current?.leave();
+    voiceRef.current = null;
     setMuted(false);
-  }, []);
+  };
 
-  // Connect to a LiveKit room and wire audio playback + lifecycle.
-  const connectRoom = useCallback(
-    async (url: string, token: string, peerId: string) => {
-      const room = new Room();
-      roomRef.current = room;
+  const endCall = (callId: string) => {
+    end.mutate({ callId });
+    leaveVoice();
+    dispatch({ type: "ended", callId });
+  };
 
-      room.on(RoomEvent.TrackSubscribed, (track: RemoteTrack) => {
-        if (track.kind === Track.Kind.Audio) {
-          const el = track.attach();
-          audioContainerRef.current?.appendChild(el);
-        }
-      });
-      room.on(RoomEvent.TrackUnsubscribed, (track: RemoteTrack) => {
-        track.detach().forEach((el) => el.remove());
-      });
-      room.on(RoomEvent.Disconnected, () => {
-        setState({ phase: "idle" });
-        roomRef.current = null;
-      });
+  /** Run a start/accept request and join the audio of the call it returns. */
+  const joinCall = async (
+    request: () => Promise<RouterOutputs["voice"]["start"]>,
+  ) => {
+    const attempt = Symbol("call attempt");
+    attemptRef.current = attempt;
+    let callId: string | undefined;
+    try {
+      const { call, url, token } = await request();
+      callId = call.id;
+      if (attemptRef.current !== attempt) {
+        end.mutate({ callId });
+        return;
+      }
+      if (lastEndedRef.current === callId) {
+        leaveVoice();
+        dispatch({ type: "reset" });
+        return;
+      }
+      dispatch({ type: "joined", call });
+      const voice = new VoiceRoom(callId, audioContainerRef.current, () =>
+        endCall(call.id),
+      );
+      voiceRef.current = voice;
+      await voice.join(url, token);
+    } catch (error) {
+      // Ended while connecting: that already cleaned up.
+      if (attemptRef.current !== attempt) return;
+      console.warn("[call] could not join", { callId, error });
+      if (callId) end.mutate({ callId });
+      leaveVoice();
+      dispatch({ type: "failed", notice: noticeFor(error) });
+    }
+  };
 
-      await room.connect(url, token);
-      await room.localParticipant.setMicrophoneEnabled(true);
-      setState({ phase: "connected", peerId });
+  const startCall = (peerId: string) => {
+    if (state.dialing || state.call) return;
+    dispatch({ type: "dial", peerId });
+    void joinCall(() => start.mutateAsync({ toUserId: peerId }));
+  };
+
+  const acceptCall = () => {
+    const call = state.call;
+    if (call?.phase !== "incoming" || state.joinedId) return;
+    dispatch({ type: "joining", callId: call.id });
+    void joinCall(() => accept.mutateAsync({ callId: call.id }));
+  };
+
+  const hangUp = () => {
+    if (state.call) {
+      endCall(state.call.id);
+    } else {
+      // Still dialing: `joinCall` ends the call once the server returns it.
+      leaveVoice();
+      dispatch({ type: "reset" });
+    }
+  };
+
+  const toggleMute = () => {
+    const next = !muted;
+    void voiceRef.current?.setMuted(next);
+    setMuted(next);
+  };
+
+  useRealtimeEvent((event) => {
+    if (event.type === "call") {
+      callEventsRef.current++;
+      dispatch({ type: "update", call: event.call });
+    } else if (event.type === "call-ended") {
+      callEventsRef.current++;
+      lastEndedRef.current = event.callId;
+      if (voiceRef.current?.callId === event.callId) leaveVoice();
+      dispatch({ type: "ended", callId: event.callId });
+    }
+  });
+
+  // Catch up on what happened before this connection was open.
+  useRealtimeOpen(() => {
+    const seen = callEventsRef.current;
+    utils.client.voice.current
+      .query()
+      .then((call) => {
+        // An event that arrived meanwhile is newer than this answer.
+        if (seen === callEventsRef.current) dispatch({ type: "sync", call });
+      })
+      .catch((error: unknown) =>
+        console.warn("[call] could not load the current call", error),
+      );
+  });
+
+  useEffect(
+    () => () => {
+      attemptRef.current = null;
+      voiceRef.current?.leave();
     },
     [],
   );
-
-  const startCall = useCallback(
-    async (peerId: string) => {
-      if (state.phase !== "idle") return;
-      setState({ phase: "outgoing", peerId });
-      try {
-        const { url, token } = await start.mutateAsync({ toUserId: peerId });
-        await connectRoom(url, token, peerId);
-      } catch {
-        setState({ phase: "idle" });
-        teardownRoom();
-      }
-    },
-    [state.phase, start, connectRoom, teardownRoom],
-  );
-
-  const acceptCall = useCallback(async () => {
-    if (state.phase !== "incoming") return;
-    const peerId = state.peerId;
-    try {
-      const { url, token } = await accept.mutateAsync({ fromUserId: peerId });
-      await connectRoom(url, token, peerId);
-    } catch {
-      setState({ phase: "idle" });
-      teardownRoom();
-    }
-  }, [state, accept, connectRoom, teardownRoom]);
-
-  const declineCall = useCallback(() => {
-    if (state.phase !== "incoming") return;
-    signal.mutate({ toUserId: state.peerId, kind: "decline" });
-    setState({ phase: "idle" });
-  }, [state, signal]);
-
-  const hangUp = useCallback(() => {
-    if (state.phase === "idle") return;
-    const kind = state.phase === "outgoing" ? "cancel" : "hangup";
-    if ("peerId" in state) signal.mutate({ toUserId: state.peerId, kind });
-    teardownRoom();
-    setState({ phase: "idle" });
-  }, [state, signal, teardownRoom]);
-
-  // React to signaling from the other party.
-  useRealtimeEvent((event) => {
-    if (event.type !== "call") return;
-
-    if (event.kind === "ring") {
-      // Ignore a second incoming call while busy (auto-decline).
-      setState((prev) =>
-        prev.phase === "idle"
-          ? { phase: "incoming", peerId: event.fromUserId }
-          : prev,
-      );
-    } else if (event.kind === "cancel") {
-      setState((prev) =>
-        prev.phase === "incoming" && prev.peerId === event.fromUserId
-          ? { phase: "idle" }
-          : prev,
-      );
-    } else if (event.kind === "decline") {
-      // Callee rejected our outgoing call.
-      teardownRoom();
-      setState((prev) =>
-        prev.phase === "outgoing" ? { phase: "idle" } : prev,
-      );
-    } else if (event.kind === "hangup") {
-      teardownRoom();
-      setState({ phase: "idle" });
-    }
-    // "accept": the callee joins the room; ParticipantConnected drives the UI
-    // via LiveKit, and we already moved to "connected" on our own connect.
-  });
-
-  const toggleMute = useCallback(() => {
-    const room = roomRef.current;
-    if (!room) return;
-    const next = !muted;
-    void room.localParticipant.setMicrophoneEnabled(!next);
-    setMuted(next);
-  }, [muted]);
-
-  useEffect(() => () => teardownRoom(), [teardownRoom]);
 
   // Ask for notification permission up front so we can alert on incoming calls
   // even when the tab isn't focused.
@@ -180,107 +181,52 @@ export function CallProvider({ children }: { children: ReactNode }) {
     ensureNotificationPermission();
   }, []);
 
-  // Ring (audible) + desktop notification while a call is incoming. Stops on
-  // any transition away from "incoming" (accepted, declined, cancelled).
-  const incomingPeerId = state.phase === "incoming" ? state.peerId : null;
+  // Ring + desktop notification for as long as a call is incoming.
+  const ringingPeerId =
+    state.call?.phase === "incoming" && !state.joinedId
+      ? state.call.peerId
+      : null;
   useEffect(() => {
-    if (!incomingPeerId) return;
+    if (!ringingPeerId) return;
 
     const ringtone = new Ringtone();
-    ringtoneRef.current = ringtone;
     ringtone.start();
-    notificationRef.current = showIncomingCallNotification(
-      handleFor(incomingPeerId),
-    );
+    const notification = showIncomingCallNotification(handleFor(ringingPeerId));
 
     return () => {
       ringtone.stop();
-      ringtoneRef.current = null;
-      notificationRef.current?.close();
-      notificationRef.current = null;
+      notification?.close();
     };
     // handleFor is derived from the friends query; intentionally excluded so a
-    // background friends refetch doesn't restart the ring. The peer id is what
-    // matters for which call we're ringing for.
+    // background friends refetch doesn't restart the ring.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [incomingPeerId]);
+  }, [ringingPeerId]);
+
+  const peerId = state.call?.peerId ?? state.dialing;
+  const phase = state.call?.phase ?? "outgoing";
 
   return (
-    <CallContext.Provider
-      value={{ startCall: (peerId) => void startCall(peerId), state }}
-    >
+    <CallContext.Provider value={{ startCall, busy: !!peerId }}>
       {children}
       <div ref={audioContainerRef} className="hidden" />
-      {state.phase !== "idle" && (
-        <div className="fixed bottom-4 right-4 z-50 w-80 rounded-2xl border border-black/30 bg-[#2b2d31] p-5 text-[#dbdee1] shadow-2xl">
-          <div className="flex flex-col items-center text-center">
-            <Avatar handle={handleFor(state.peerId)} size="lg" />
-            <p className="mt-3 text-lg font-bold text-white">
-              @{handleFor(state.peerId)}
-            </p>
-            <p className="text-sm text-zinc-400">
-              {state.phase === "incoming"
-                ? "Incoming call…"
-                : state.phase === "outgoing"
-                  ? "Calling…"
-                  : "Voice connected"}
-            </p>
-
-            {state.phase === "outgoing" && (
-              <span className="mt-2 flex gap-1">
-                <span className="h-1.5 w-1.5 animate-bounce rounded-full bg-indigo-400 [animation-delay:-0.3s]" />
-                <span className="h-1.5 w-1.5 animate-bounce rounded-full bg-indigo-400 [animation-delay:-0.15s]" />
-                <span className="h-1.5 w-1.5 animate-bounce rounded-full bg-indigo-400" />
-              </span>
-            )}
-          </div>
-
-          <div className="mt-5 flex gap-2">
-            {state.phase === "incoming" && (
-              <>
-                <Button
-                  className="flex-1 bg-emerald-600 hover:bg-emerald-500"
-                  onClick={() => void acceptCall()}
-                >
-                  <Phone size={16} /> Accept
-                </Button>
-                <Button
-                  className="flex-1 bg-rose-600 hover:bg-rose-500"
-                  onClick={declineCall}
-                >
-                  <PhoneOff size={16} /> Decline
-                </Button>
-              </>
-            )}
-            {state.phase === "outgoing" && (
-              <Button
-                className="w-full bg-rose-600 hover:bg-rose-500"
-                onClick={hangUp}
-              >
-                <PhoneOff size={16} /> Cancel
-              </Button>
-            )}
-            {state.phase === "connected" && (
-              <>
-                <Button
-                  variant="secondary"
-                  className="flex-1"
-                  onClick={toggleMute}
-                >
-                  {muted ? <MicOff size={16} /> : <Mic size={16} />}
-                  {muted ? "Unmute" : "Mute"}
-                </Button>
-                <Button
-                  className="flex-1 bg-rose-600 hover:bg-rose-500"
-                  onClick={hangUp}
-                >
-                  <PhoneOff size={16} /> Hang up
-                </Button>
-              </>
-            )}
-          </div>
-        </div>
-      )}
+      {peerId ? (
+        <CallOverlay
+          phase={phase}
+          handle={handleFor(peerId)}
+          elsewhere={
+            phase !== "incoming" && !state.dialing && !state.joinedId
+          }
+          muted={muted}
+          onAccept={acceptCall}
+          onEnd={hangUp}
+          onToggleMute={toggleMute}
+        />
+      ) : state.notice ? (
+        <CallNotice
+          notice={state.notice}
+          onDismiss={() => dispatch({ type: "reset" })}
+        />
+      ) : null}
     </CallContext.Provider>
   );
 }

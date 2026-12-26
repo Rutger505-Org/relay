@@ -1,5 +1,5 @@
 import { TRPCError } from "@trpc/server";
-import { and, eq, or } from "drizzle-orm";
+import { and, eq, inArray } from "drizzle-orm";
 import { z } from "zod";
 
 import {
@@ -8,7 +8,7 @@ import {
 } from "@/server/api/trpc";
 import { friendship, user } from "@/server/db/schema";
 import { usernameSchema } from "@/server/api/routers/me";
-import { getAcceptedFriendIds } from "@/server/friends";
+import { friendshipBetween, getAcceptedFriendIds } from "@/server/friends";
 import { publishToUser, whichOnline } from "@/server/realtime";
 
 /** Tell a user their friend list/requests changed so their UI refetches. */
@@ -65,18 +65,7 @@ export const friendsRouter = createTRPCRouter({
       const existing = await ctx.db
         .select()
         .from(friendship)
-        .where(
-          or(
-            and(
-              eq(friendship.requesterId, me),
-              eq(friendship.addresseeId, input.userId),
-            ),
-            and(
-              eq(friendship.requesterId, input.userId),
-              eq(friendship.addresseeId, me),
-            ),
-          ),
-        );
+        .where(friendshipBetween(me, input.userId));
 
       if (existing.length) {
         throw new TRPCError({
@@ -174,33 +163,13 @@ export const friendsRouter = createTRPCRouter({
   /** List my accepted friends. */
   list: protectedProcedure.query(async ({ ctx }) => {
     const me = ctx.session.user.id;
-    const rows = await ctx.db
-      .select({
-        requesterId: friendship.requesterId,
-        addresseeId: friendship.addresseeId,
-      })
-      .from(friendship)
-      .where(
-        and(
-          eq(friendship.status, "accepted"),
-          or(
-            eq(friendship.requesterId, me),
-            eq(friendship.addresseeId, me),
-          ),
-        ),
-      );
-
-    const friendIds = rows.map((r) =>
-      r.requesterId === me ? r.addresseeId : r.requesterId,
-    );
+    const friendIds = await getAcceptedFriendIds(ctx.db, me);
     if (!friendIds.length) return [];
 
     return ctx.db
       .select(publicUserColumns)
       .from(user)
-      .where(
-        or(...friendIds.map((id) => eq(user.id, id))),
-      );
+      .where(inArray(user.id, friendIds));
   }),
 
   /** Remove a friend (deletes the relationship in either direction). */
@@ -210,18 +179,7 @@ export const friendsRouter = createTRPCRouter({
       const me = ctx.session.user.id;
       await ctx.db
         .delete(friendship)
-        .where(
-          or(
-            and(
-              eq(friendship.requesterId, me),
-              eq(friendship.addresseeId, input.userId),
-            ),
-            and(
-              eq(friendship.requesterId, input.userId),
-              eq(friendship.addresseeId, me),
-            ),
-          ),
-        );
+        .where(friendshipBetween(me, input.userId));
 
       notifyFriendsChanged(input.userId, me);
     }),

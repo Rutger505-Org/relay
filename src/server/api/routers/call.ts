@@ -4,24 +4,9 @@ import { z } from "zod";
 
 import { env } from "@/env";
 import { createTRPCRouter, protectedProcedure } from "@/server/api/trpc";
-import type { db } from "@/server/db";
-import { dmMessage } from "@/server/db/schema";
-import { getAcceptedFriendIds } from "@/server/friends";
-import {
-  beginCall,
-  endCall,
-  markCallConnected,
-  publishToUser,
-  type ActiveCall,
-} from "@/server/realtime";
-
-/**
- * Deterministic room name for a 1:1 call, so both participants compute the same
- * room without coordinating. Order-independent (sorted pair).
- */
-function roomNameFor(a: string, b: string): string {
-  return `call_${[a, b].sort().join("_")}`;
-}
+import { viewFor, type ActiveCall } from "@/server/call-registry";
+import { calls, logCall } from "@/server/calls";
+import { assertFriends } from "@/server/friends";
 
 /** Ensure LiveKit is configured, returning its settings or a clear error. */
 function livekitConfig() {
@@ -35,155 +20,87 @@ function livekitConfig() {
   return { url: LIVEKIT_URL, key: LIVEKIT_API_KEY, secret: LIVEKIT_API_SECRET };
 }
 
-/** Mint a short-lived join token for `identity` to join `roomName`. */
-async function mintToken(
-  key: string,
-  secret: string,
-  identity: string,
-  roomName: string,
-): Promise<string> {
-  const at = new AccessToken(key, secret, { identity, ttl: "1h" });
-  at.addGrant({
+/** The call plus short-lived credentials for `userId` to join its room. */
+async function joinDetails(
+  { url, key, secret }: ReturnType<typeof livekitConfig>,
+  call: ActiveCall,
+  userId: string,
+) {
+  const token = new AccessToken(key, secret, { identity: userId, ttl: "1h" });
+  token.addGrant({
     roomJoin: true,
-    room: roomName,
+    room: `call_${call.id}`,
     canPublish: true,
     canSubscribe: true,
   });
-  return at.toJwt();
-}
-
-/**
- * Persist a call-log entry into the DM thread and push it to both parties so it
- * shows up live in the conversation. The row is owned by the caller (sender) ->
- * callee (recipient). Missed calls are left unread so the callee gets a badge;
- * outcomes the callee already saw (declined / completed) are pre-read.
- */
-async function logCall(
-  conn: typeof db,
-  call: ActiveCall,
-  status: "completed" | "missed" | "declined" | "canceled",
-  durationSec: number | null,
-): Promise<void> {
-  const [created] = await conn
-    .insert(dmMessage)
-    .values({
-      senderId: call.callerId,
-      recipientId: call.calleeId,
-      body: "Call",
-      type: "call",
-      callStatus: status,
-      callDurationSec: durationSec,
-      // Only a missed call should nag the callee with an unread badge.
-      readAt: status === "missed" ? null : new Date(),
-    })
-    .returning();
-
-  if (!created) return;
-  publishToUser(call.callerId, { type: "dm", message: created });
-  publishToUser(call.calleeId, { type: "dm", message: created });
+  return { call: viewFor(call, userId), url, token: await token.toJwt() };
 }
 
 export const callRouter = createTRPCRouter({
-  /** Start ringing a friend. Returns the caller's own room credentials. */
+  /** The call I am in or being rung for, for clients that just connected. */
+  current: protectedProcedure.query(({ ctx }) => {
+    const me = ctx.session.user.id;
+    const call = calls.current(me);
+    return call ? viewFor(call, me) : null;
+  }),
+
+  /** Start ringing a friend. */
   start: protectedProcedure
     .input(z.object({ toUserId: z.string().min(1) }))
     .mutation(async ({ ctx, input }) => {
       const me = ctx.session.user.id;
-      const { url, key, secret } = livekitConfig();
+      const config = livekitConfig();
+      await assertFriends(ctx.db, me, input.toUserId);
 
-      const friendIds = await getAcceptedFriendIds(ctx.db, me);
-      if (!friendIds.includes(input.toUserId)) {
+      const result = calls.start(me, input.toUserId);
+      if (result.status === "self-busy") {
         throw new TRPCError({
-          code: "FORBIDDEN",
-          message: "You can only call friends.",
+          code: "CONFLICT",
+          message: "You are already in a call.",
         });
       }
-
-      const roomName = roomNameFor(me, input.toUserId);
-      const token = await mintToken(key, secret, me, roomName);
-
-      beginCall(roomName, me, input.toUserId);
-      publishToUser(input.toUserId, {
-        type: "call",
-        kind: "ring",
-        fromUserId: me,
-        roomName,
-      });
-
-      return { url, token, roomName };
+      if (result.status === "peer-busy") {
+        console.info("[call] callee is busy", {
+          callerId: me,
+          calleeId: input.toUserId,
+        });
+        await logCall(
+          { callerId: me, calleeId: input.toUserId },
+          "missed",
+          null,
+        );
+        throw new TRPCError({
+          code: "CONFLICT",
+          message: "Your friend is in another call.",
+        });
+      }
+      return joinDetails(config, result.call, me);
     }),
 
-  /** Accept an incoming call from `fromUserId`. Returns join credentials. */
+  /** Answer a call that is ringing for me. */
   accept: protectedProcedure
-    .input(z.object({ fromUserId: z.string().min(1) }))
+    .input(z.object({ callId: z.string().min(1) }))
     .mutation(async ({ ctx, input }) => {
       const me = ctx.session.user.id;
-      const { url, key, secret } = livekitConfig();
+      const config = livekitConfig();
 
-      const friendIds = await getAcceptedFriendIds(ctx.db, me);
-      if (!friendIds.includes(input.fromUserId)) {
+      const call = calls.accept(input.callId, me);
+      if (!call) {
         throw new TRPCError({
-          code: "FORBIDDEN",
-          message: "You can only call friends.",
+          code: "NOT_FOUND",
+          message: "This call is no longer ringing.",
         });
       }
-
-      const roomName = roomNameFor(me, input.fromUserId);
-      const token = await mintToken(key, secret, me, roomName);
-
-      markCallConnected(roomName);
-      publishToUser(input.fromUserId, {
-        type: "call",
-        kind: "accept",
-        fromUserId: me,
-        roomName,
-      });
-
-      return { url, token, roomName };
+      return joinDetails(config, call, me);
     }),
 
-  /** Signal call control to the other party: decline, cancel or hang up. */
-  signal: protectedProcedure
-    .input(
-      z.object({
-        toUserId: z.string().min(1),
-        kind: z.enum(["decline", "cancel", "hangup"]),
-      }),
-    )
-    .mutation(async ({ ctx, input }) => {
+  /** Decline, cancel or hang up. No-op when the call is already over. */
+  end: protectedProcedure
+    .input(z.object({ callId: z.string().min(1) }))
+    .mutation(({ ctx, input }) => {
       const me = ctx.session.user.id;
-      const roomName = roomNameFor(me, input.toUserId);
-
-      // Relay the control signal to the other party.
-      publishToUser(input.toUserId, {
-        type: "call",
-        kind: input.kind,
-        fromUserId: me,
-        roomName,
-      });
-
-      // Log the call to the thread exactly once, on the terminal signal. The
-      // active-call record tells us caller/callee and whether it connected,
-      // independent of who sent this signal.
-      const call = endCall(roomName);
-      if (!call) return;
-
-      if (input.kind === "hangup") {
-        if (call.connectedAt) {
-          const durationSec = Math.max(
-            0,
-            Math.round((Date.now() - call.connectedAt) / 1000),
-          );
-          await logCall(ctx.db, call, "completed", durationSec);
-        } else {
-          // Hung up before connecting — treat as a missed call.
-          await logCall(ctx.db, call, "missed", null);
-        }
-      } else if (input.kind === "decline") {
-        await logCall(ctx.db, call, "declined", null);
-      } else {
-        // "cancel": caller gave up before the callee answered.
-        await logCall(ctx.db, call, "missed", null);
+      if (!calls.end(input.callId, me)) {
+        console.debug("[call] nothing to end", { ...input, userId: me });
       }
     }),
 });

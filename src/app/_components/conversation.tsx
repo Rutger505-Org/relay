@@ -3,9 +3,11 @@
 import { Avatar } from "@/app/_components/avatar";
 import { useRealtimeEvent } from "@/app/_components/realtime";
 import { Input } from "@/components/ui/input";
-import { api } from "@/trpc/react";
+import { api, type RouterOutputs } from "@/trpc/react";
 import { PhoneMissed, Phone, SendHorizontal } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
+
+type Message = RouterOutputs["messages"]["conversation"][number];
 
 /** Format a call duration in seconds as "m:ss". */
 function formatDuration(seconds: number): string {
@@ -19,7 +21,7 @@ function formatDuration(seconds: number): string {
  * `mine` is true when the viewer was the caller (the row's sender).
  */
 function callLabel(
-  status: "completed" | "missed" | "declined" | "canceled" | null,
+  status: Message["callStatus"],
   durationSec: number | null,
   mine: boolean,
 ): string {
@@ -29,7 +31,6 @@ function callLabel(
     case "declined":
       return mine ? "Call declined" : "You declined the call";
     case "missed":
-    case "canceled":
       return mine ? "No answer" : "Missed call";
     default:
       return "Voice call";
@@ -87,14 +88,7 @@ export function Conversation({
     utils.messages.conversation.setData({ withUserId: otherUserId }, (prev) => {
       if (!prev) return prev;
       if (prev.some((existing) => existing.id === m.id)) return prev;
-      return [
-        ...prev,
-        {
-          ...m,
-          createdAt: new Date(m.createdAt),
-          readAt: m.readAt ? new Date(m.readAt) : null,
-        },
-      ];
+      return [...prev, m];
     });
   });
 

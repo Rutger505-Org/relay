@@ -19,7 +19,7 @@ import { useMemo, useState } from "react";
  */
 export function AppShell({ myId }: { myId: string }) {
   const utils = api.useUtils();
-  const { startCall, state: callState } = useCall();
+  const { startCall, busy } = useCall();
 
   const profile = api.me.profile.useQuery();
   const friends = api.friends.list.useQuery();
@@ -248,8 +248,8 @@ export function AppShell({ myId }: { myId: string }) {
                 size="icon"
                 variant="ghost"
                 className="text-zinc-300 hover:text-white"
-                disabled={callState.phase !== "idle"}
-                onClick={() => void startCall(selectedFriend.id)}
+                disabled={busy}
+                onClick={() => startCall(selectedFriend.id)}
                 title="Start voice call"
               >
                 <Phone />

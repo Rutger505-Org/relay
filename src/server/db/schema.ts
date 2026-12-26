@@ -145,7 +145,7 @@ export const dmMessage = sqliteTable(
       .default("text"),
     // Only set for type === "call". Outcome of the call and its length.
     callStatus: text("call_status", {
-      enum: ["completed", "missed", "declined", "canceled"],
+      enum: ["completed", "missed", "declined"],
     }),
     callDurationSec: int("call_duration_sec", { mode: "number" }),
     createdAt: int("created_at", { mode: "timestamp" })

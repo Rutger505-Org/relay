@@ -1,6 +1,7 @@
 "use client";
 
 import { useSession } from "@/client/auth";
+import type { RealtimeEvent } from "@/server/realtime";
 import {
   createContext,
   useContext,
@@ -8,40 +9,13 @@ import {
   useRef,
   type ReactNode,
 } from "react";
+import SuperJSON from "superjson";
 
-/**
- * Shape of events pushed from the server over the single SSE connection.
- * Mirrors `RealtimeEvent` on the server (serialized as JSON).
- */
-export type ClientRealtimeEvent =
-  | {
-      type: "dm";
-      message: {
-        id: number;
-        senderId: string;
-        recipientId: string;
-        body: string;
-        type: "text" | "call";
-        callStatus: "completed" | "missed" | "declined" | "canceled" | null;
-        callDurationSec: number | null;
-        createdAt: string;
-        readAt: string | null;
-      };
-    }
-  | { type: "typing"; fromUserId: string; typing: boolean }
-  | { type: "presence"; userId: string; online: boolean }
-  | { type: "friends" }
-  | {
-      type: "call";
-      kind: "ring" | "accept" | "decline" | "cancel" | "hangup";
-      fromUserId: string;
-      roomName: string;
-    };
-
-type Listener = (event: ClientRealtimeEvent) => void;
+type Listener = (event: RealtimeEvent) => void;
 
 const RealtimeContext = createContext<{
   subscribe: (listener: Listener) => () => void;
+  subscribeOpen: (listener: () => void) => () => void;
 } | null>(null);
 
 /**
@@ -52,16 +26,21 @@ const RealtimeContext = createContext<{
 export function RealtimeProvider({ children }: { children: ReactNode }) {
   const { data: session } = useSession();
   const listenersRef = useRef<Set<Listener>>(new Set());
+  const openListenersRef = useRef<Set<() => void>>(new Set());
 
   useEffect(() => {
     if (!session) return;
 
     const source = new EventSource("/api/stream");
+    source.onopen = () => {
+      for (const listener of openListenersRef.current) listener();
+    };
     source.onmessage = (e) => {
-      let event: ClientRealtimeEvent;
+      let event: RealtimeEvent;
       try {
-        event = JSON.parse(e.data as string) as ClientRealtimeEvent;
-      } catch {
+        event = SuperJSON.parse<RealtimeEvent>(e.data as string);
+      } catch (error) {
+        console.warn("[realtime] unreadable event", error);
         return;
       }
       for (const listener of listenersRef.current) listener(event);
@@ -75,8 +54,13 @@ export function RealtimeProvider({ children }: { children: ReactNode }) {
     return () => listenersRef.current.delete(listener);
   };
 
+  const subscribeOpen = (listener: () => void) => {
+    openListenersRef.current.add(listener);
+    return () => openListenersRef.current.delete(listener);
+  };
+
   return (
-    <RealtimeContext.Provider value={{ subscribe }}>
+    <RealtimeContext.Provider value={{ subscribe, subscribeOpen }}>
       {children}
     </RealtimeContext.Provider>
   );
@@ -96,5 +80,23 @@ export function useRealtimeEvent(handler: Listener) {
   useEffect(() => {
     if (!ctx) return;
     return ctx.subscribe((event) => handlerRef.current(event));
+  }, [ctx]);
+}
+
+/**
+ * Runs every time the connection opens, also after a reconnect. Events from
+ * before that moment were missed: fetch whatever they would have changed.
+ */
+export function useRealtimeOpen(handler: () => void) {
+  const ctx = useContext(RealtimeContext);
+  const handlerRef = useRef(handler);
+
+  useEffect(() => {
+    handlerRef.current = handler;
+  });
+
+  useEffect(() => {
+    if (!ctx) return;
+    return ctx.subscribeOpen(() => handlerRef.current());
   }, [ctx]);
 }
