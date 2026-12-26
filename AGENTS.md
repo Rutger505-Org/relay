@@ -23,6 +23,7 @@ Older stack than the template: Tailwind v3 (`tailwind.config.ts`), zod 3.
 - `src/server/db/schema.ts`: template auth tables + `friendship` (pending/accepted/blocked), `dmMessage` (`type` text|call, `callStatus`, `callDurationSec`, `readAt`).
 - `src/server/auth.ts`: email+password (min 8) + `sendResetPassword`; no magic link.
 - `src/app/api/stream/route.ts`: SSE per logged-in user, 25 s heartbeat, broadcasts presence.
+- `src/app/api/health/route.ts`: readiness probe (env + database). `src/app/api/trpc/[trpc]/route.ts`: tRPC handler, logs internal errors without input.
 - `src/app/page.tsx`: server-side redirect to `/sign-in`, else the app shell. `/sign-in` holds sign-in and sign-up (`/sign-up` redirects); `/forgot-password`, `/reset-password`.
 - `src/app/_components/`: `app-shell.tsx` (sidebar, friends), `conversation.tsx` (chat, typing, call log), `realtime.tsx` (`RealtimeProvider`, `useRealtimeEvent`, `ClientRealtimeEvent`), `call.tsx` (`CallProvider`, `useCall`: idle/outgoing/incoming/connected + LiveKit room), `ringtone.ts`, `avatar.tsx`.
 - `deploy/main.tf`: template resources + LiveKit server, generated keys, media LoadBalancer.
@@ -50,6 +51,7 @@ Older stack than the template: Tailwind v3 (`tailwind.config.ts`), zod 3.
 
 ## Deploy + voice
 
+- Production deploys only after lint and typecheck pass; previews don't wait for them.
 - Prod `https://relay.rutgerpronk.com`, previews `https://pr-<N>.relay.rutgerpronk.com`, namespaces `relay-*`.
 - LiveKit is self-hosted in the app's namespace; keys generated per env, no GitHub secrets. Signaling via the app ingress at `wss://<host>/rtc` (port 7880); media UDP 7882 / TCP 7881.
 - Media LoadBalancer pinned to MetalLB `192.168.178.233` in **production only** (`terraform.workspace == "production"`).
@@ -61,4 +63,5 @@ Older stack than the template: Tailwind v3 (`tailwind.config.ts`), zod 3.
 - **Calls failing on previews is expected**: they get a ClusterIP, no media IP.
 - `voice.signal` has no friendship check, unlike `start`/`accept`.
 - `LIVEKIT_*` env optional; unset → call API returns "Voice calling is not configured on this server."
-- `deploy/main.tf` lacks the `BETTER_AUTH_URL` that karaoke-type needed against "Invalid origin" on auth POSTs.
+- Auth POST fails with "Invalid origin" behind the ingress (TLS ends there): needs `BETTER_AUTH_URL=https://<hostname>`, set in `deploy/main.tf`.
+- Deploy times out on the Deployment (`/api/health` never ready): usually a missing env var failing `src/env.ts`; check pod logs.

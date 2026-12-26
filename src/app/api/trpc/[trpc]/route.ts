@@ -1,7 +1,6 @@
 import { fetchRequestHandler } from "@trpc/server/adapters/fetch";
 import { type NextRequest } from "next/server";
 
-import { env } from "@/env";
 import { appRouter } from "@/server/api/root";
 import { createTRPCContext } from "@/server/api/trpc";
 
@@ -15,20 +14,27 @@ const createContext = async (req: NextRequest) => {
   });
 };
 
+/** Outer database errors can quote query parameters, such as message text. */
+function rootCause(error: Error): Error {
+  let current = error;
+  while (current.cause instanceof Error) current = current.cause;
+  return current;
+}
+
 const handler = (req: NextRequest) =>
   fetchRequestHandler({
     endpoint: "/api/trpc",
     req,
     router: appRouter,
     createContext: () => createContext(req),
-    onError:
-      env.NODE_ENV === "development"
-        ? ({ path, error }) => {
-            console.error(
-              `❌ tRPC failed on ${path ?? "<no-path>"}: ${error.message}`,
-            );
-          }
-        : undefined,
+    onError: ({ path, error }) => {
+      const where = path ?? "<no-path>";
+      if (error.code !== "INTERNAL_SERVER_ERROR") {
+        console.debug(`[trpc] ${where} failed: ${error.code}`);
+        return;
+      }
+      console.error(`[trpc] ${where} failed`, rootCause(error));
+    },
   });
 
 export { handler as GET, handler as POST };

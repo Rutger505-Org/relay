@@ -352,6 +352,26 @@ resource "kubernetes_deployment" "app" {
             container_port = var.application_port
           }
 
+          # The rollout (and so the deploy) only succeeds once the app answers;
+          # until then the previous pod keeps serving.
+          readiness_probe {
+            http_get {
+              path = "/api/health"
+              port = var.application_port
+            }
+            period_seconds    = 5
+            timeout_seconds   = 3
+            failure_threshold = 3
+          }
+
+          # Public URL for Better Auth: TLS ends at the ingress, so the origin
+          # derived from the request is http:// and every auth POST fails with
+          # "Invalid origin".
+          env {
+            name  = "BETTER_AUTH_URL"
+            value = "https://${var.hostname}"
+          }
+
           env_from {
             config_map_ref {
               name = kubernetes_config_map.app.metadata[0].name

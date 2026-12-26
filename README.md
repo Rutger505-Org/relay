@@ -41,7 +41,6 @@ The following variables are configured at the organisation level and are inherit
 The following secrets must be configured per repository.
 
 - `DEPLOYMENT_AUTH_SECRET` - Better Auth secret for encrypting JWTs (generate with `bunx auth secret --raw`).
-- `DEPLOYMENT_DISCORD_WEBHOOK_URL` - Discord webhook URL for in-application alerts.
 
 The following secrets are configured at the organisation level and are inherited automatically — no action needed per repository.
 
