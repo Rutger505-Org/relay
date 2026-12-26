@@ -36,6 +36,8 @@ export async function GET(request: Request): Promise<Response> {
   const userId = session.user.id;
   const encoder = new TextEncoder();
 
+  console.debug("[stream] opened", { userId });
+
   // Tell friends this user came online (only on their first connection).
   const justCameOnline = addConnection(userId);
   if (justCameOnline) {
@@ -64,6 +66,7 @@ export async function GET(request: Request): Promise<Response> {
       }, HEARTBEAT_MS);
 
       const close = () => {
+        console.debug("[stream] closed", { userId });
         clearInterval(heartbeat);
         unsubscribe();
         // Broadcast offline when this was the user's last open connection.

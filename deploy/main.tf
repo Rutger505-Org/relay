@@ -280,13 +280,19 @@ resource "kubernetes_deployment" "app" {
   }
 
   timeouts {
-    create = "1m"
-    update = "1m"
+    create = "3m"
+    update = "3m"
     delete = "1m"
   }
 
   spec {
     replicas = var.replicas
+
+    # Never two pods at once: each has its own realtime and call state, so users
+    # on different pods wouldn't get each other's events.
+    strategy {
+      type = "Recreate"
+    }
 
     selector {
       match_labels = {
@@ -315,6 +321,8 @@ resource "kubernetes_deployment" "app" {
 
       spec {
         automount_service_account_token = false
+        # Open event streams never finish by themselves: don't wait long for them.
+        termination_grace_period_seconds = 5
 
         init_container {
           name  = "${var.application_name}-migrate-db"

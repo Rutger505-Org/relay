@@ -38,6 +38,7 @@ Older stack than the template: Tailwind v3 (`tailwind.config.ts`), zod 3.
 
 ## Recipes
 
+- **State fed by events**: put it in a query; every (re)connect refetches all queries (`RealtimeProvider`). State outside a query: catch up in `useRealtimeOpen`.
 - **Realtime event**: variant in `RealtimeEvent` (`src/server/realtime.ts`), sent as superjson so the client uses the same type → `publishToUser` in the mutation → `useRealtimeEvent` in the component.
 - **Chat feature**: column/type in `schema.ts` + migration → `routers/messages.ts` → `conversation.tsx`; live update via a realtime event.
 - **Friend/privacy rule**: `routers/friends.ts` and `src/server/friends.ts`.
@@ -61,7 +62,7 @@ Older stack than the template: Tailwind v3 (`tailwind.config.ts`), zod 3.
 
 ## Pitfalls
 
-- **Single pod only**: realtime and call state live in memory. More replicas need shared pub/sub (e.g. Redis); a deploy drops connections and running call state.
+- **Single pod only**: realtime and call state live in memory. More replicas need shared pub/sub (e.g. Redis); a deploy (`Recreate`, so a short outage) drops connections and call state; browsers reconnect and refetch, audio of a running call continues.
 - **Calls failing on previews is expected**: they get a ClusterIP, no media IP.
 - `LIVEKIT_*` env optional; unset → call API returns "Voice calling is not configured on this server."
 - Auth POST fails with "Invalid origin" behind the ingress (TLS ends there): needs `BETTER_AUTH_URL=https://<hostname>`, set in `deploy/main.tf`.

@@ -2,6 +2,7 @@
 
 import { useSession } from "@/client/auth";
 import type { RealtimeEvent } from "@/server/realtime";
+import { api } from "@/trpc/react";
 import {
   createContext,
   useContext,
@@ -10,6 +11,8 @@ import {
   type ReactNode,
 } from "react";
 import SuperJSON from "superjson";
+
+const MAX_RETRY_MS = 15_000;
 
 type Listener = (event: RealtimeEvent) => void;
 
@@ -25,29 +28,53 @@ const RealtimeContext = createContext<{
  */
 export function RealtimeProvider({ children }: { children: ReactNode }) {
   const { data: session } = useSession();
+  const userId = session?.user.id;
+  const utils = api.useUtils();
   const listenersRef = useRef<Set<Listener>>(new Set());
   const openListenersRef = useRef<Set<() => void>>(new Set());
 
   useEffect(() => {
-    if (!session) return;
+    if (!userId) return;
 
-    const source = new EventSource("/api/stream");
-    source.onopen = () => {
-      for (const listener of openListenersRef.current) listener();
-    };
-    source.onmessage = (e) => {
-      let event: RealtimeEvent;
-      try {
-        event = SuperJSON.parse<RealtimeEvent>(e.data as string);
-      } catch (error) {
-        console.warn("[realtime] unreadable event", error);
-        return;
-      }
-      for (const listener of listenersRef.current) listener(event);
-    };
+    let source: EventSource;
+    let retryTimer: ReturnType<typeof setTimeout>;
+    let failures = 0;
 
-    return () => source.close();
-  }, [session]);
+    const connect = () => {
+      source = new EventSource("/api/stream");
+      source.onopen = () => {
+        console.info("[realtime] connected", { failures });
+        failures = 0;
+        // Events from before this moment were missed.
+        void utils.invalidate();
+        for (const listener of openListenersRef.current) listener();
+      };
+      source.onmessage = (e) => {
+        let event: RealtimeEvent;
+        try {
+          event = SuperJSON.parse<RealtimeEvent>(e.data as string);
+        } catch (error) {
+          console.warn("[realtime] unreadable event", error);
+          return;
+        }
+        for (const listener of listenersRef.current) listener(event);
+      };
+      source.onerror = () => {
+        // The browser retries a dropped connection itself, but gives up on an
+        // error response, such as the ingress' 503 during a deploy.
+        if (source.readyState !== EventSource.CLOSED) return;
+        const delay = Math.min(1_000 * 2 ** failures++, MAX_RETRY_MS);
+        console.warn("[realtime] connection refused", { failures, delay });
+        retryTimer = setTimeout(connect, delay);
+      };
+    };
+    connect();
+
+    return () => {
+      clearTimeout(retryTimer);
+      source.close();
+    };
+  }, [userId, utils]);
 
   const subscribe = (listener: Listener) => {
     listenersRef.current.add(listener);
@@ -84,8 +111,8 @@ export function useRealtimeEvent(handler: Listener) {
 }
 
 /**
- * Runs every time the connection opens, also after a reconnect. Events from
- * before that moment were missed: fetch whatever they would have changed.
+ * Runs every time the connection opens, also after a reconnect, to catch up on
+ * missed events. Queries need nothing: the provider refetches all of them.
  */
 export function useRealtimeOpen(handler: () => void) {
   const ctx = useContext(RealtimeContext);

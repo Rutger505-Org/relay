@@ -1,7 +1,10 @@
 "use client";
 
 import { Avatar } from "@/app/_components/avatar";
-import { useRealtimeEvent } from "@/app/_components/realtime";
+import {
+  useRealtimeEvent,
+  useRealtimeOpen,
+} from "@/app/_components/realtime";
 import { Input } from "@/components/ui/input";
 import { api, type RouterOutputs } from "@/trpc/react";
 import { PhoneMissed, Phone, SendHorizontal } from "lucide-react";
@@ -91,6 +94,9 @@ export function Conversation({
       return [...prev, m];
     });
   });
+
+  // The "stopped typing" event may have been missed.
+  useRealtimeOpen(() => setTheyTyping(false));
 
   const send = api.messages.send.useMutation({ onSuccess: () => setBody("") });
 
